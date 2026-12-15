@@ -28,6 +28,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# True while GLOO_SOCKET_IFNAME in this process holds the loopback default that
+# check_and_update_config installed (not a value the operator chose).
+_gloo_loopback_installed = False
+
 
 # Large command buffers cut per-step decode commit overhead but inflate the
 # transient profile peak that profile_run charges against the KV budget, so
@@ -1176,6 +1180,31 @@ class MetalPlatform(Platform):
         # limit where the memory trade is safe (policy on the class constants
         # above; spawned engine workers inherit the environment).
         cls._default_mb_per_buffer(vllm_config)
+
+        # Single-node, single-process serving rendezvouses over gloo on this
+        # host. With no interface named, gloo resolves the machine hostname and
+        # can stall for tens of seconds (or pick a VPN tunnel) before the engine
+        # is usable. Pin the loopback interface (lo0 on macOS), but only for
+        # the one topology that never leaves the machine, and never override an
+        # explicit choice; multi-process and multi-node setups keep gloo's own
+        # interface selection. Runs in the API-server process before the engine
+        # child is created, so the child inherits it.
+        global _gloo_loopback_installed
+        local_only = (
+            parallel_config.tensor_parallel_size == 1
+            and parallel_config.pipeline_parallel_size == 1
+            and parallel_config.data_parallel_size == 1
+        )
+        if local_only and "GLOO_SOCKET_IFNAME" not in os.environ:
+            os.environ["GLOO_SOCKET_IFNAME"] = "lo0"
+            _gloo_loopback_installed = True
+        elif not local_only and _gloo_loopback_installed:
+            # An earlier single-process config in this process installed the
+            # default; a topology that leaves the machine must not inherit it.
+            # A value the operator has set since is theirs and stays.
+            if os.environ.get("GLOO_SOCKET_IFNAME") == "lo0":
+                del os.environ["GLOO_SOCKET_IFNAME"]
+            _gloo_loopback_installed = False
 
         # Log memory configuration
         total_mem = cls.get_device_total_memory()
